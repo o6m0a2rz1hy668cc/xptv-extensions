@@ -1,0 +1,17 @@
+{
+  "name": "看剧AI / 懂片帝 XPTV 源",
+  "sites": [
+    {
+      "name": "看剧AI",
+      "type": 3,
+      "api": "csp_kanju44",
+      "ext": "https://raw.githubusercontent.com/你的用户名/你的仓库名/main/kanju44.js"
+    },
+    {
+      "name": "懂片帝",
+      "type": 3,
+      "api": "csp_dongpian6",
+      "ext": "https://raw.githubusercontent.com/你的用户名/你的仓库名/main/dongpian6.js"
+    }
+  ]
+}
