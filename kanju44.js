@@ -104,6 +104,7 @@ const appConfig = {
   ver: 1,
   title: '看剧AI',
   site: SITE,
+  danmaku: false,
   tabs: [
     { name: '最近更新', ext: { id: 'latest' } },
     { name: '电影', ext: { id: 'movie' } },
@@ -275,6 +276,23 @@ async function getCards(ext) {
   return jsonify({ list: cards, filter: filter })
 }
 
+async function getLineOptions(det) {
+  const eps = (det.episodes || []).filter(function (e) { return e.episode_track !== 'extras' })
+  const ep = eps[0] || (det.episodes || [])[0]
+  if (!ep || !ep.token) return []
+  const path = '/v1/playback/resolve/' + encodeURIComponent(ep.token) + '?view=compact' +
+    (det.content_kind ? '&content_kind=' + encodeURIComponent(det.content_kind) : '') +
+    (det.episode_count ? '&episode_count=' + encodeURIComponent(det.episode_count) : '')
+  let rv = await apiGet(path)
+  if (!rv || !rv.line_options || !rv.line_options.length) {
+    try {
+      const cookie = await ensureAnonCookie(false)
+      rv = await apiGet(path, cookie)
+    } catch (e) {}
+  }
+  return (rv && rv.line_options) || []
+}
+
 async function getTracks(ext) {
   ext = argsify(ext)
   let list = []
@@ -285,19 +303,60 @@ async function getTracks(ext) {
     const episodes = (det.episodes || []).slice()
     const mainEps = episodes.filter(function (e) { return e.episode_track !== 'extras' })
     const extras = episodes.filter(function (e) { return e.episode_track === 'extras' })
-    const makeTrack = function (e, name) {
-      return { name: name || e.title || '正片', pan: '', ext: { token: e.token, content_kind: det.content_kind, episode_count: det.episode_count } }
+    const lines = await getLineOptions(det)
+
+    const makeTrack = function (e, line) {
+      const te = { token: e.token, content_kind: det.content_kind, episode_count: det.episode_count }
+      if (line) { te.provider_id = line.provider_id || ''; te.play_from = line.play_from || ''; te.line_label = line.display_label || line.label || '' }
+      return { name: e.title || '正片', pan: '', ext: te }
     }
-    if (mainEps.length) {
-      list.push({ title: '正片', tracks: mainEps.map(function (e) { return makeTrack(e, e.title) }) })
+
+    if (lines.length) {
+      // 按线路分组：每个分组是一条线路，里面是该线路的全部剧集
+      const seen = {}
+      const groups = []
+      for (let i = 0; i < lines.length; i++) {
+        const l = lines[i]
+        const key = (l.provider_id || '') + '|' + (l.play_from || '') + '|' + (l.display_label || l.label || '')
+        if (seen[key]) continue
+        seen[key] = 1
+        const label = l.display_label || l.label || l.provider_name || l.provider_id || ('线路' + (groups.length + 1))
+        const tracks = (mainEps.length ? mainEps : episodes).map(function (e) { return makeTrack(e, l) })
+        if (tracks.length) groups.push({ title: label, tracks: tracks })
+        if (groups.length >= 50) break
+      }
+      if (groups.length) list = groups
+      if (extras.length) {
+        list.push({ title: '花絮', tracks: extras.map(function (e) { return makeTrack(e, null) }) })
+      }
     }
-    if (extras.length) {
-      list.push({ title: '花絮', tracks: extras.map(function (e) { return makeTrack(e, e.title) }) })
+
+    if (!list.length) {
+      if (mainEps.length) list.push({ title: '正片', tracks: mainEps.map(function (e) { return makeTrack(e, null) }) })
+      if (extras.length) list.push({ title: '花絮', tracks: extras.map(function (e) { return makeTrack(e, null) }) })
     }
   } catch (e) {
     $print('看剧AI getTracks err: ' + e)
   }
   return jsonify({ list: list })
+}
+
+async function resolveOneLine(line, cookie) {
+  if (!line) return ''
+  if (line.url_kind === 'm3u8' || line.url_kind === 'mp4') {
+    if (line.url && line.url.indexOf('resolve://') !== 0) return line.url
+    return ''
+  }
+  let ticket = line.resolve_ticket || ''
+  if (!ticket && line.url && line.url.indexOf('resolve://') === 0) ticket = line.url.slice(10)
+  if (!ticket) return ''
+  let j = await apiPost('/v1/playback/resolve-line?view=compact', { ticket: ticket }, cookie)
+  if (!j || !j.line || !j.line.url) {
+    cookie = await ensureAnonCookie(true)
+    j = await apiPost('/v1/playback/resolve-line?view=compact', { ticket: ticket }, cookie)
+  }
+  if (j && j.line && j.line.url && j.line.url.indexOf('resolve://') !== 0) return j.line.url
+  return ''
 }
 
 async function getPlayinfo(ext) {
@@ -316,34 +375,47 @@ async function getPlayinfo(ext) {
     }
     const lines = (rv && rv.line_options) || []
     const urls = []
-    for (let i = 0; i < lines.length; i++) {
-      const l = lines[i]
-      if (l.url_kind === 'm3u8' || l.url_kind === 'mp4') {
-        if (l.url && l.url.indexOf('resolve://') !== 0) urls.push(l.url)
+    let chosen = null
+    if (ext.provider_id || ext.play_from) {
+      for (let i = 0; i < lines.length; i++) {
+        const l = lines[i]
+        if ((!ext.provider_id || l.provider_id === ext.provider_id) && (!ext.play_from || l.play_from === ext.play_from)) { chosen = l; break }
       }
     }
+    if (!chosen) {
+      for (let i = 0; i < lines.length; i++) { if (lines[i].selected) { chosen = lines[i]; break } }
+    }
+    if (!chosen) chosen = lines[0]
+    if (chosen) {
+      try {
+        const u = await resolveOneLine(chosen, cookie)
+        if (u) urls.push(u)
+      } catch (e) {
+        $print('看剧AI resolve chosen line err: ' + e)
+      }
+    }
+    // 选中线路解析失败时回退到站点默认线路
+    if (!urls.length && lines.length) {
+      for (let i = 0; i < lines.length; i++) {
+        const l = lines[i]
+        if (l === chosen) continue
+        if (!l.selected && l.url_kind !== 'm3u8' && l.url_kind !== 'mp4') continue
+        try {
+          const u = await resolveOneLine(l, cookie)
+          if (u) { urls.push(u); break }
+        } catch (e) {}
+      }
+    }
+    // 附加直链线路作为备用
     for (let i = 0; i < lines.length; i++) {
       const l = lines[i]
-      if (l.url_kind !== 'resolve_ticket') continue
-      let ticket = l.resolve_ticket || ''
-      if (!ticket && l.url && l.url.indexOf('resolve://') === 0) ticket = l.url.slice(10)
-      if (!ticket) continue
-      try {
-        let j = await apiPost('/v1/playback/resolve-line?view=compact', { ticket: ticket }, cookie)
-        if (!j || !j.line || !j.line.url) {
-          cookie = await ensureAnonCookie(true)
-          j = await apiPost('/v1/playback/resolve-line?view=compact', { ticket: ticket }, cookie)
-        }
-        if (j && j.line && j.line.url && j.line.url.indexOf('resolve://') !== 0) {
-          urls.push(j.line.url)
-          break
-        }
-      } catch (e) {
-        $print('看剧AI resolve-line err: ' + e)
+      if (l === chosen) continue
+      if (l.url_kind === 'm3u8' || l.url_kind === 'mp4') {
+        if (l.url && l.url.indexOf('resolve://') !== 0 && urls.indexOf(l.url) === -1) urls.push(l.url)
       }
     }
     if (urls.length) {
-      return jsonify({ urls: urls, headers: [{ 'User-Agent': UA, 'Referer': SITE + '/' }] })
+      return jsonify({ urls: urls, headers: [{ 'User-Agent': UA, 'Referer': SITE + '/' }], danmaku: false })
     }
   } catch (e) {
     $print('看剧AI getPlayinfo err: ' + e)
